@@ -51,6 +51,7 @@
 #include "parquet/level_conversion.h"
 #include "parquet/level_decoder_internal.h"
 #include "parquet/properties.h"
+#include "parquet/row_selection_internal.h"
 #include "parquet/statistics.h"
 #include "parquet/thrift_internal.h"  // IWYU pragma: keep
 #include "parquet/windows_fixup.h"    // for OPTIONAL
@@ -258,6 +259,36 @@ class SerializedPageReader : public PageReader {
   // called then the content of previous page might be invalidated.
   std::shared_ptr<Page> NextPage() override;
 
+  void SetFilteredOffsetIndex(std::shared_ptr<const internal::FilteredOffsetIndex> index,
+                              internal::OpenPageStream open_stream) {
+    dictionary_ = index->dictionary_range();
+    filtered_index_ = std::move(index);
+    open_page_stream_ = std::move(open_stream);
+  }
+
+  bool has_filtered_offset_index() const { return filtered_index_ != nullptr; }
+
+  // At a page boundary, the logical cursor is just past the previous physical
+  // page. A repeated visit can skip pages retained for another visit.
+  int64_t SkipWholePages(int64_t rows) {
+    const auto& index = *filtered_index_;
+    const int64_t start =
+        next_filtered_page_ == 0 ? 0 : index.end_row_exclusive(next_filtered_page_ - 1);
+    while (next_filtered_page_ < index.page_count()) {
+      if (index.end_row_exclusive(next_filtered_page_) - start > rows) {
+        const auto gap = index.first_row_index(next_filtered_page_) - start;
+        if (gap > rows) {
+          throw ParquetException("Selected row is outside the filtered page index");
+        }
+        return gap;
+      }
+      ++next_filtered_page_;
+    }
+    return next_filtered_page_ == 0
+               ? 0
+               : index.end_row_exclusive(next_filtered_page_ - 1) - start;
+  }
+
   void set_max_page_header_size(uint32_t size) override { max_page_header_size_ = size; }
 
  private:
@@ -276,6 +307,10 @@ class SerializedPageReader : public PageReader {
 
   const ReaderProperties properties_;
   std::shared_ptr<ArrowInputStream> stream_;
+  std::shared_ptr<const internal::FilteredOffsetIndex> filtered_index_;
+  ::arrow::io::ReadRange dictionary_{};
+  size_t next_filtered_page_ = 0;
+  internal::OpenPageStream open_page_stream_;
 
   format::PageHeader current_page_header_;
 
@@ -410,6 +445,18 @@ std::shared_ptr<Page> SerializedPageReader::NextPage() {
   // Loop here because there may be unhandled page types that we skip until
   // finding a page that we do know what to do with
   while (seen_num_values_ < total_num_values_) {
+    ::arrow::io::ReadRange page_bytes{};
+    const bool dictionary = dictionary_.length > 0;
+    if (filtered_index_) {
+      if (next_filtered_page_ == filtered_index_->page_count()) return nullptr;
+      if (dictionary) {
+        page_bytes = std::exchange(dictionary_, {});
+      } else {
+        page_ordinal_ = filtered_index_->page_ordinal(next_filtered_page_);
+        page_bytes = filtered_index_->page_range(next_filtered_page_++);
+      }
+      stream_ = open_page_stream_(page_bytes);
+    }
     int64_t header_size = 0;
     int64_t allowed_page_size = kDefaultPageHeaderSize;
 
@@ -449,6 +496,18 @@ std::shared_ptr<Page> SerializedPageReader::NextPage() {
     int32_t uncompressed_len = current_page_header_.uncompressed_page_size;
     if (compressed_len < 0 || uncompressed_len < 0) {
       throw ParquetException("Invalid page header");
+    }
+
+    if (filtered_index_) {
+      const auto type = LoadEnumSafe(&current_page_header_.type);
+      if (!dictionary &&
+          (header_size + compressed_len != page_bytes.length ||
+           (type != PageType::DATA_PAGE && type != PageType::DATA_PAGE_V2))) {
+        throw ParquetException("Offset index does not match data page header");
+      }
+      if (dictionary && type != PageType::DICTIONARY_PAGE) {
+        throw ParquetException("Expected dictionary page before first indexed data page");
+      }
     }
 
     EncodedStatistics data_page_statistics;
@@ -599,6 +658,13 @@ std::shared_ptr<Buffer> SerializedPageReader::DecompressIfNeeded(
 }
 
 }  // namespace
+
+void internal::SetFilteredOffsetIndex(PageReader* reader,
+                                      std::shared_ptr<const FilteredOffsetIndex> index,
+                                      OpenPageStream open_stream) {
+  checked_cast<SerializedPageReader*>(reader)->SetFilteredOffsetIndex(
+      std::move(index), std::move(open_stream));
+}
 
 std::unique_ptr<PageReader> PageReader::Open(
     std::shared_ptr<ArrowInputStream> stream, int64_t total_num_values,
@@ -1152,8 +1218,16 @@ class ColumnChunkReader {
         descr_(descr),
         pool_(pool) {}
 
+  void set_serialized_pages(bool value) { serialized_pages_ = value; }
+
   void SetPageReader(std::unique_ptr<PageReader> reader) {
     current_page_ = nullptr;
+    num_buffered_values_ = 0;
+    num_decoded_values_ = 0;
+    auto* serialized =
+        serialized_pages_ ? checked_cast<SerializedPageReader*>(reader.get()) : nullptr;
+    indexed_pager_ =
+        serialized && serialized->has_filtered_offset_index() ? serialized : nullptr;
     pager_ = std::move(reader);
     current_decoder_.SetDecoder(nullptr);
     decoders_.clear();
@@ -1221,6 +1295,8 @@ class ColumnChunkReader {
   int64_t Skip(int64_t num_values_to_skip);
 
  protected:
+  bool serialized_pages_ = false;
+  SerializedPageReader* indexed_pager_ = nullptr;
   SkippableTypedDecoder<DType> current_decoder_;
   DefLevelDecoder def_levels_decoder_;
   RepLevelDecoder rep_levels_decoder_;
@@ -1459,7 +1535,13 @@ template <typename Traits>
 int64_t ColumnChunkReader<Traits>::Skip(int64_t num_values_to_skip) {
   int64_t values_to_skip = num_values_to_skip;
   // Optimization: Do not call HasNext() when values_to_skip == 0.
-  while (values_to_skip > 0 && EnsureDataPage()) {
+  while (values_to_skip > 0) {
+    if (this->indexed_pager_ && this->max_rep_level() == 0 &&
+        this->available_values_current_page() == 0) {
+      values_to_skip -= this->indexed_pager_->SkipWholePages(values_to_skip);
+      if (values_to_skip == 0) break;
+    }
+    if (!EnsureDataPage()) break;
     // If the number of values to skip is more than the number of undecoded values, skip
     // the whole Page without decoding levels or values.
     const int32_t available_values = this->available_values_current_page();
@@ -2033,6 +2115,11 @@ int64_t TypedRecordReader<DT, VS>::SkipRecordsRepeated(int64_t num_records) {
   // means that for the last record that was counted, we have not seen all
   // of its values yet.
   while (!at_record_start_ || skipped_records < num_records) {
+    if (this->indexed_pager_ && this->available_values_current_page() == 0) {
+      skipped_records +=
+          this->indexed_pager_->SkipWholePages(num_records - skipped_records);
+      if (skipped_records == num_records) break;
+    }
     // Is there more data to read in this row group?
     // HasNextInternal() will advance to the next page if necessary.
     if (!this->EnsureDataPage()) {
@@ -2108,6 +2195,7 @@ int64_t TypedRecordReader<DT, VS>::DelimitRecords(int64_t num_records) {
   if (ARROW_PREDICT_FALSE(num_records == 0 || !has_buffered_levels())) {
     return 0;
   }
+  const int64_t start = levels_position_;
   int64_t records_read = 0;
   const int16_t* const rep_levels = this->rep_levels();
   ARROW_DCHECK_GT(this->max_rep_level(), 0);
@@ -2150,6 +2238,13 @@ int64_t TypedRecordReader<DT, VS>::DelimitRecords(int64_t num_records) {
       break;
     }
   }
+  // An indexed page ends on a record boundary, including for repeated fields.
+  // Close its last record without fetching the next page for lookahead.
+  if (!at_record_start_ && this->indexed_pager_ &&
+      levels_position_ - start == this->available_values_current_page()) {
+    ++records_read;
+    at_record_start_ = true;
+  }
   return records_read;
 }
 
@@ -2174,6 +2269,11 @@ void TypedRecordReader<DT, VS>::Reset() {
 
 template <typename DT, typename VS>
 void TypedRecordReader<DT, VS>::SetPageReader(std::unique_ptr<PageReader> reader) {
+  // Preserve levels belonging to output records, but discard read-ahead from
+  // the previous row group, which may have been only partially consumed.
+  const int64_t levels_end = levels_written();
+  def_levels_.Erase(levels_position_, levels_end);
+  rep_levels_.Erase(levels_position_, levels_end);
   at_record_start_ = true;
   Base::SetPageReader(std::move(reader));
 }
@@ -3082,56 +3182,67 @@ RecordReaderSelector GetRecordReaderKind(const RecordReader::MakeParams& params)
   return RecordReaderSelector::General;
 }
 
+template <typename Reader, typename... Args>
+std::shared_ptr<RecordReader> MakeTypedReader(bool serialized_pages, Args&&... args) {
+  auto reader = std::make_shared<Reader>(std::forward<Args>(args)...);
+  reader->set_serialized_pages(serialized_pages);
+  return reader;
+}
+
 /// Construct `Reader<kReaderKind>` with the constructor arguments matching `kReaderKind`.
 ///
 /// `extra_args` are appended after the arguments common to all kinds.
 template <template <RecordReaderSelector> typename Reader, typename... ExtraArgs>
 std::shared_ptr<RecordReader> MakeRecordReader(const RecordReader::MakeParams& params,
+                                               bool serialized_pages,
                                                ExtraArgs&&... extra_args) {
   switch (GetRecordReaderKind(params)) {
     case RecordReaderSelector::Required:
-      return std::make_shared<Reader<RecordReaderSelector::Required>>(
-          params.descr, params.pool, std::forward<ExtraArgs>(extra_args)...);
+      return MakeTypedReader<Reader<RecordReaderSelector::Required>>(
+          serialized_pages, params.descr, params.pool,
+          std::forward<ExtraArgs>(extra_args)...);
     case RecordReaderSelector::FlatOptional:
-      return std::make_shared<Reader<RecordReaderSelector::FlatOptional>>(
-          params.descr, params.pool, params.read_dense_for_nullable,
+      return MakeTypedReader<Reader<RecordReaderSelector::FlatOptional>>(
+          serialized_pages, params.descr, params.pool, params.read_dense_for_nullable,
           std::forward<ExtraArgs>(extra_args)...);
     case RecordReaderSelector::General:
-      return std::make_shared<Reader<RecordReaderSelector::General>>(
-          params.descr, params.leaf_info, params.pool, params.read_dense_for_nullable,
-          std::forward<ExtraArgs>(extra_args)...);
+      return MakeTypedReader<Reader<RecordReaderSelector::General>>(
+          serialized_pages, params.descr, params.leaf_info, params.pool,
+          params.read_dense_for_nullable, std::forward<ExtraArgs>(extra_args)...);
   }
   ::arrow::Unreachable();
 }
 
 std::shared_ptr<RecordReader> MakeByteArrayRecordReader(
-    const RecordReader::MakeParams& params) {
+    const RecordReader::MakeParams& params, bool serialized_pages) {
   if (params.read_dictionary) {
-    return MakeRecordReader<ByteArrayDictionaryRecordReader>(params);
+    return MakeRecordReader<ByteArrayDictionaryRecordReader>(params, serialized_pages);
   }
-  return MakeRecordReader<ByteArrayChunkedRecordReader>(params, params.arrow_type);
+  return MakeRecordReader<ByteArrayChunkedRecordReader>(params, serialized_pages,
+                                                        params.arrow_type);
 }
 
 template <typename DType>
 std::shared_ptr<RecordReader> DispatchTypedRecordReader(
-    const RecordReader::MakeParams& params) {
+    const RecordReader::MakeParams& params, bool serialized_pages) {
   if constexpr (std::is_same_v<DType, FLBAType>) {
-    return MakeRecordReader<FLBARecordReader>(params);
+    return MakeRecordReader<FLBARecordReader>(params, serialized_pages);
   } else {
     using ValueSink = ValueSinkBuffer<typename DType::c_type>;
     const ColumnDescriptor* descr = params.descr;
     MemoryPool* pool = params.pool;
     switch (GetRecordReaderKind(params)) {
       case RecordReaderSelector::Required:
-        return std::make_shared<RequiredTypedRecordReader<DType, ValueSink>>(
-            descr, pool, ValueSink(pool));
+        return MakeTypedReader<RequiredTypedRecordReader<DType, ValueSink>>(
+            serialized_pages, descr, pool, ValueSink(pool));
       case RecordReaderSelector::FlatOptional:
-        return std::make_shared<FlatOptionalTypedRecordReader<DType, ValueSink>>(
-            descr, pool, params.read_dense_for_nullable, ValueSink(pool));
-      case RecordReaderSelector::General:
-        return std::make_shared<TypedRecordReader<DType, ValueSink>>(
-            descr, params.leaf_info, pool, params.read_dense_for_nullable,
+        return MakeTypedReader<FlatOptionalTypedRecordReader<DType, ValueSink>>(
+            serialized_pages, descr, pool, params.read_dense_for_nullable,
             ValueSink(pool));
+      case RecordReaderSelector::General:
+        return MakeTypedReader<TypedRecordReader<DType, ValueSink>>(
+            serialized_pages, descr, params.leaf_info, pool,
+            params.read_dense_for_nullable, ValueSink(pool));
     }
     ::arrow::Unreachable();
   }
@@ -3155,25 +3266,30 @@ std::shared_ptr<RecordReader> RecordReader::Make(
 }
 
 std::shared_ptr<RecordReader> RecordReader::Make(const MakeParams& params) {
+  return MakeFileRecordReader(params, false);
+}
+
+std::shared_ptr<RecordReader> MakeFileRecordReader(const RecordReader::MakeParams& params,
+                                                   bool serialized_pages) {
   const ColumnDescriptor* descr = params.descr;
   switch (descr->physical_type()) {
     case Type::BOOLEAN:
-      return DispatchTypedRecordReader<BooleanType>(params);
+      return DispatchTypedRecordReader<BooleanType>(params, serialized_pages);
     case Type::INT32:
-      return DispatchTypedRecordReader<Int32Type>(params);
+      return DispatchTypedRecordReader<Int32Type>(params, serialized_pages);
     case Type::INT64:
-      return DispatchTypedRecordReader<Int64Type>(params);
+      return DispatchTypedRecordReader<Int64Type>(params, serialized_pages);
     case Type::INT96:
-      return DispatchTypedRecordReader<Int96Type>(params);
+      return DispatchTypedRecordReader<Int96Type>(params, serialized_pages);
     case Type::FLOAT:
-      return DispatchTypedRecordReader<FloatType>(params);
+      return DispatchTypedRecordReader<FloatType>(params, serialized_pages);
     case Type::DOUBLE:
-      return DispatchTypedRecordReader<DoubleType>(params);
+      return DispatchTypedRecordReader<DoubleType>(params, serialized_pages);
     case Type::BYTE_ARRAY: {
-      return MakeByteArrayRecordReader(params);
+      return MakeByteArrayRecordReader(params, serialized_pages);
     }
     case Type::FIXED_LEN_BYTE_ARRAY:
-      return DispatchTypedRecordReader<FLBAType>(params);
+      return DispatchTypedRecordReader<FLBAType>(params, serialized_pages);
     default: {
       // PARQUET-1481: This can occur if the file is corrupt
       const auto type = static_cast<int>(descr->physical_type());

@@ -26,6 +26,7 @@
 #include "parquet/file_reader.h"
 #include "parquet/platform.h"
 #include "parquet/properties.h"
+#include "parquet/row_selection.h"
 
 namespace arrow {
 
@@ -176,6 +177,22 @@ class PARQUET_EXPORT FileReader {
   virtual ::arrow::Result<std::unique_ptr<::arrow::RecordBatchReader>>
   GetRecordBatchReader(const std::vector<int>& row_group_indices,
                        const std::vector<int>& column_indices) = 0;
+
+  /// \brief Read selected logical rows in the order of the supplied row groups.
+  ///
+  /// The selection counts rows across the concatenated groups, including
+  /// repeated visits. Column indices refer to Parquet leaves. An empty
+  /// projection preserves the selected row count. An empty selection reads
+  /// no rows. A trailing skip is ignored. Overlong selections follow
+  /// parquet-rs Auto and may fail when reading a batch.
+  ///
+  /// A usable offset index allows unselected pages to be skipped. Pre-buffering
+  /// can coalesce nearby reads. The selection is copied. This FileReader must
+  /// outlive the returned reader.
+  /// \note API EXPERIMENTAL
+  ::arrow::Result<std::unique_ptr<::arrow::RecordBatchReader>> GetRecordBatchReader(
+      const std::vector<int>& row_group_indices, const std::vector<int>& column_indices,
+      const RowSelection& selection);
 
   /// \brief Return a generator of record batches.
   ///

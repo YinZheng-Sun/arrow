@@ -90,6 +90,12 @@ Parquet reader
 .. doxygenclass:: parquet::arrow::FileReaderBuilder
    :members:
 
+.. doxygenstruct:: parquet::RowSelector
+   :members:
+
+.. doxygenclass:: parquet::RowSelection
+   :members:
+
 .. doxygengroup:: parquet-arrow-reader-factories
    :content-only:
 
